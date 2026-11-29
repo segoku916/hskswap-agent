@@ -20,9 +20,11 @@ import { hskChain } from "./wallet.js";
  *   simulation outcome is logged verbatim — on an unfunded wallet it is
  *   expected to revert, which is itself useful proof the call is well-formed
  *   up to the balance/allowance checks.
- * - Execute (--execute + PRIVATE_KEY in env): the same call is simulated
- *   first; only if the simulation succeeds is an ERC20 approval (when needed)
- *   and then the swap actually sent.
+ * - Execute (--execute + PRIVATE_KEY in env): if the router's ERC20
+ *   allowance for the input token is short, the approval is sent FIRST
+ *   (an allowance alone moves no funds, and without it the simulation
+ *   can never succeed — the router's transferFrom reverts). The swap
+ *   itself is then simulated, and only sent if the simulation succeeds.
  */
 
 export const routerAbi = parseAbi([
@@ -146,40 +148,42 @@ export async function executeSwap(
     sqrtPriceLimitX96: 0n,
   };
 
-  let simulationOk = false;
-  let simulationDetail = "";
-  try {
-    await client.simulateContract({
-      account: cfg.agentAddress,
-      address: cfg.routerAddress,
-      abi: routerAbi,
-      functionName: "exactInputSingle",
-      args: [params],
-    });
-    simulationOk = true;
-    simulationDetail = "eth_call simulation succeeded";
-  } catch (err) {
-    simulationDetail = `eth_call simulation reverted: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`;
-  }
-
-  if (!execute) {
-    return { mode: "dry-run", simulationOk, simulationDetail };
-  }
-  if (!cfg.privateKey) {
+  if (execute && !cfg.privateKey) {
     throw new Error("--execute requires PRIVATE_KEY in the environment");
   }
-  if (!simulationOk) {
-    return { mode: "execute", simulationOk, simulationDetail };
+
+  const simulate = async (): Promise<{ ok: boolean; detail: string }> => {
+    try {
+      await client.simulateContract({
+        account: cfg.agentAddress,
+        address: cfg.routerAddress,
+        abi: routerAbi,
+        functionName: "exactInputSingle",
+        args: [params],
+      });
+      return { ok: true, detail: "eth_call simulation succeeded" };
+    } catch (err) {
+      return {
+        ok: false,
+        detail: `eth_call simulation reverted: ${err instanceof Error ? err.message.split("\n")[0] : String(err)}`,
+      };
+    }
+  };
+
+  if (!execute) {
+    const sim = await simulate();
+    return { mode: "dry-run", simulationOk: sim.ok, simulationDetail: sim.detail };
   }
 
-  const account = privateKeyToAccount(cfg.privateKey);
+  // Execute mode: ensure the router's allowance BEFORE simulating. With a
+  // short allowance the router simulation always reverts on transferFrom,
+  // so an approve-after-simulate order could never be reached.
+  const account = privateKeyToAccount(cfg.privateKey as `0x${string}`);
   const wallet = createWalletClient({
     account,
     chain: hskChain(cfg),
     transport: http(cfg.rpcUrl),
   });
-
-  // Approve the router for tokenIn if the allowance is short.
   const allowance = await client.readContract({
     address: plan.tokenIn,
     abi: erc20Abi,
@@ -196,6 +200,11 @@ export async function executeSwap(
     await client.waitForTransactionReceipt({ hash: approveHash });
   }
 
+  const sim = await simulate();
+  if (!sim.ok) {
+    return { mode: "execute", simulationOk: sim.ok, simulationDetail: sim.detail };
+  }
+
   const txHash = await wallet.writeContract({
     address: cfg.routerAddress,
     abi: routerAbi,
@@ -203,5 +212,5 @@ export async function executeSwap(
     args: [params],
   });
   await client.waitForTransactionReceipt({ hash: txHash });
-  return { mode: "execute", simulationOk, simulationDetail, txHash };
+  return { mode: "execute", simulationOk: sim.ok, simulationDetail: sim.detail, txHash };
 }
